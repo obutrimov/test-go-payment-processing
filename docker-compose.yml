@@ -1,0 +1,123 @@
+# Стек Go-порта: PostgreSQL + RabbitMQ + четыре процесса (спецификация §11,
+# план §9). Быстрый старт: cp .env.example .env && docker compose up --build
+# Интеграционные тесты: docker compose --profile test run --rm test
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: payment_postgres
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data/
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    container_name: payment_rabbitmq
+    environment:
+      - RABBITMQ_DEFAULT_USER=${RABBITMQ_DEFAULT_USER}
+      - RABBITMQ_DEFAULT_PASS=${RABBITMQ_DEFAULT_PASS}
+    ports:
+      - "5672:5672"    # AMQP
+      - "15672:15672"  # Management UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_port_connectivity"]
+      interval: 5s
+      timeout: 10s
+      retries: 10
+      start_period: 10s
+
+  # api брокер не использует (только PostgreSQL), поэтому зависит лишь от
+  # postgres и не требует RABBITMQ_* (config.Load, профиль api).
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: payment_api
+    command: api
+    ports:
+      - "8000:8000"
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  consumer:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: payment_consumer
+    command: consumer
+    restart: on-failure
+    ports:
+      # health-сервер (/healthz, /readyz, /debug/pprof/): только loopback —
+      # pprof-эндпоинты не должны быть доступны извне.
+      - "127.0.0.1:8081:8081"
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  relay:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: payment_relay
+    command: relay
+    restart: on-failure
+    ports:
+      # health-сервер (/healthz, /readyz, /debug/pprof/): только loopback.
+      - "127.0.0.1:8082:8082"
+    env_file: .env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  webhook-receiver:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    container_name: payment_webhook_receiver
+    command: webhook-receiver
+    ports:
+      - "9000:9000"
+    env_file: .env
+
+  # Интеграционные тесты: builder-стадия содержит исходники и Go-тулчейн,
+  # поэтому vet и тесты (включая -race, для которого в builder установлен
+  # build-base) запускаются прямо в ней.
+  test:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+      target: builder
+    container_name: payment_test
+    profiles: ["test"]
+    command:
+      - sh
+      - -c
+      - go vet ./... && go test -race ./...
+    env_file: .env
+    environment:
+      - RUN_INTEGRATION_TESTS=1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
